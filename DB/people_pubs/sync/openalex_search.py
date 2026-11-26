@@ -2,8 +2,13 @@
 """
 people_pubs.sync.openalex_search
 
-Search OpenAlex works by grant/award number and/or affiliation and ingest into
-biblio.publications/authorships, mirroring the other searchers.
+Search OpenAlex works by grant/award number, affiliation and/or author ORCID
+and ingest into biblio.publications/authorships, mirroring the other searchers.
+
+Fork change (LingLab, see FORK.md): the author ORCID scope (--author-orcid,
+--only-person-id, --all-people) is not in upstream PubDex. OpenAlex links
+works to an author's ORCID iD even when the ORCID profile lists no works, so
+this finds far more of a member's publications than orcid_works alone.
 
 Examples:
   python -m people_pubs.sync.openalex_search \
@@ -13,6 +18,9 @@ Examples:
     --count 100 --min-interval 0.2 \
     --source-token openalex-funding \
     --debug
+
+Every work of the roster's people, from a year on:
+  python -m people_pubs.sync.openalex_search --all-people --from-year 2024
 
 If OpenAlex rejects the grant filter (HTTP 400), try:
   --award-mode search
@@ -57,8 +65,9 @@ from people_pubs.db.people import (
 )
 from people_pubs.services.crossref_client import normalize_doi
 from people_pubs.sync.crossref_backfill import merge_source_of_truth
+from people_pubs.sync.crossref_search import _load_author_orcids_for_people
 from people_pubs.utils.identifiers import normalize_orcid
-from people_pubs.sync.scaffold import SearchStats, _lookup_existing_publication, _strip_orcid
+from people_pubs.sync.scaffold import SearchStats, _lookup_existing_publication, _parse_person_id_list, _strip_orcid
 
 
 LOGGER = logging.getLogger("people_pubs.openalex_search")
@@ -152,8 +161,11 @@ def _build_filter(
     from_year: Optional[int],
     to_year: Optional[int],
     award_field: str,
+    author_orcid: Optional[str] = None,
 ) -> str:
     filters: List[str] = []
+    if author_orcid:
+        filters.append(f"author.orcid:https://orcid.org/{author_orcid}")
     if award:
         filters.append(f"{award_field}:{award}")
     if affiliation:
@@ -173,29 +185,34 @@ def _iter_query_specs(
     *,
     from_year: Optional[int],
     to_year: Optional[int],
+    author_orcids: Sequence[str] = (),
 ) -> Iterable[Tuple[str, Optional[str], Dict[str, Any]]]:
     awards_list = list(awards) or [None]
     affiliations_list = list(affiliations) or [None]
+    author_orcids_list = list(author_orcids) or [None]
 
     for award in awards_list:
         for affiliation in affiliations_list:
-            filt = _build_filter(
-                award=award if award_mode in {"filter", "both"} else None,
-                affiliation=affiliation,
-                from_year=from_year,
-                to_year=to_year,
-                award_field=award_field,
-            )
-            search = str(award) if (award and award_mode in {"query", "both"}) else None
-            context = {
-                "award": award,
-                "affiliation": affiliation,
-                "from_year": from_year,
-                "to_year": to_year,
-                "award_mode": award_mode,
-                "award_field": award_field,
-            }
-            yield filt, search, context
+            for author_orcid in author_orcids_list:
+                filt = _build_filter(
+                    award=award if award_mode in {"filter", "both"} else None,
+                    affiliation=affiliation,
+                    from_year=from_year,
+                    to_year=to_year,
+                    award_field=award_field,
+                    author_orcid=author_orcid,
+                )
+                search = str(award) if (award and award_mode in {"query", "both"}) else None
+                context = {
+                    "award": award,
+                    "affiliation": affiliation,
+                    "author_orcid": author_orcid,
+                    "from_year": from_year,
+                    "to_year": to_year,
+                    "award_mode": award_mode,
+                    "award_field": award_field,
+                }
+                yield filt, search, context
 
 
 def _iter_openalex_items(
@@ -261,6 +278,46 @@ def _iter_openalex_items(
             return
 
 
+def _load_all_people_orcids(conn) -> List[str]:
+    """Every ORCID iD in app.identities_orcid, ordered by person_id."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT person_id FROM app.identities_orcid ORDER BY person_id")
+        rows = cur.fetchall()
+    ids: List[int] = []
+    for row in rows:
+        try:
+            ids.append(int(row["person_id"]))  # dict_row
+        except Exception:
+            ids.append(int(row[0]))
+    return _load_author_orcids_for_people(conn, ids)
+
+
+def _resolve_author_orcids(
+    conn,
+    author_orcids: Sequence[str],
+    *,
+    only_person_ids: Optional[Sequence[int]],
+    all_people: bool,
+) -> List[str]:
+    """--author-orcid values, then the selected people's ORCIDs, normalised and deduplicated."""
+    if (only_person_ids or all_people) and conn is None:
+        raise SystemExit("--only-person-id and --all-people need the database (remove --no-db).")
+    candidates: List[str] = list(author_orcids or [])
+    if all_people:
+        candidates += _load_all_people_orcids(conn)
+    elif only_person_ids:
+        candidates += _load_author_orcids_for_people(conn, only_person_ids)
+    out: List[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        norm = _strip_orcid(str(raw or ""))
+        if not norm or norm.lower() in seen:
+            continue
+        seen.add(norm.lower())
+        out.append(norm)
+    return out
+
+
 def run_openalex_search(
     *,
     dsn: Optional[str],
@@ -282,6 +339,9 @@ def run_openalex_search(
     skip_existing: bool,
     refresh_authorships: bool,
     commit_every: int,
+    author_orcids: Sequence[str] = (),
+    only_person_ids: Optional[Sequence[int]] = None,
+    all_people: bool = False,
 ) -> SearchStats:
     if debug:
         logging.getLogger().setLevel(logging.DEBUG)
@@ -303,6 +363,16 @@ def run_openalex_search(
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     with httpx.Client(headers=headers, timeout=30.0, http2=True) as client:
         with db_conn(dsn) if not no_db else nullcontext() as conn:
+            resolved_orcids = _resolve_author_orcids(
+                conn,
+                author_orcids,
+                only_person_ids=only_person_ids,
+                all_people=all_people,
+            )
+            if not (awards or affiliations or resolved_orcids):
+                # Without any constraint the query would be all of OpenAlex.
+                LOGGER.warning("No ORCID values found for the person selection; no queries will run.")
+                return stats
             for filt, search, context in _iter_query_specs(
                 awards,
                 affiliations,
@@ -310,6 +380,7 @@ def run_openalex_search(
                 award_field=award_field,
                 from_year=from_year,
                 to_year=to_year,
+                author_orcids=resolved_orcids,
             ):
                 if max_records is not None and stats.processed >= max_records:
                     break
@@ -491,11 +562,26 @@ def run_openalex_search(
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Search OpenAlex by grant/affiliation and ingest into biblio.* tables."
+        description="Search OpenAlex by grant/affiliation/author ORCID and ingest into biblio.* tables."
     )
     ap.add_argument("--dsn", help="Optional PostgreSQL DSN (otherwise PG* env vars).")
     ap.add_argument("--award", action="append", default=[], help="Award/grant number (repeatable).")
     ap.add_argument("--affiliation", action="append", default=[], help="Affiliation search term (repeatable).")
+    ap.add_argument(
+        "--author-orcid",
+        action="append",
+        default=[],
+        help="Author ORCID iD to filter in OpenAlex (repeatable). Fork addition.",
+    )
+    ap.add_argument(
+        "--only-person-id",
+        help="ORCIDs of these person_id(s): single id, CSV file, or comma-separated list. Fork addition.",
+    )
+    ap.add_argument(
+        "--all-people",
+        action="store_true",
+        help="ORCIDs of every person in the database, one query each. Fork addition.",
+    )
     ap.add_argument(
         "--award-mode",
         choices=["filter", "query", "both"],
@@ -550,8 +636,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO, format="%(message)s")
 
-    if not (args.award or args.affiliation):
-        raise SystemExit("Provide at least one of --award or --affiliation.")
+    only_person_ids = _parse_person_id_list(args.only_person_id)
+    if not (args.award or args.affiliation or args.author_orcid or only_person_ids or args.all_people):
+        raise SystemExit(
+            "Provide at least one of --award, --affiliation, --author-orcid, --only-person-id or --all-people."
+        )
+    if args.no_db and (only_person_ids or args.all_people):
+        raise SystemExit("--only-person-id and --all-people need the database (remove --no-db).")
 
     stats = run_openalex_search(
         dsn=args.dsn or DEFAULT_DSN,
@@ -573,6 +664,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         skip_existing=bool(args.skip_existing),
         refresh_authorships=bool(args.refresh_authorships),
         commit_every=int(args.commit_every or 0),
+        author_orcids=args.author_orcid,
+        only_person_ids=only_person_ids,
+        all_people=bool(args.all_people),
     )
 
     LOGGER.info(

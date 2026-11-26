@@ -781,6 +781,11 @@ python -m people_pubs.sync.openalex_search \
 
 # If OpenAlex rejects award filters, use query mode:
 python -m people_pubs.sync.openalex_search --award 12345678 --award-mode query --debug
+
+# Fork addition (FORK.md): every work of the roster's people, by their ORCID iDs, one query each
+python -m people_pubs.sync.openalex_search --all-people --from-year 2024
+python -m people_pubs.sync.openalex_search --author-orcid 0000-0002-1825-0097
+python -m people_pubs.sync.openalex_search --only-person-id 213
 ```
 
 ### Semantic Scholar search (grant/affiliation ingest)
